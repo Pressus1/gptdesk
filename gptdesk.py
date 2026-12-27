@@ -243,15 +243,20 @@ def totp(secret, step=30, digits=6):
 
 
 def otp_code(secret):
-    """Сначала 2fa.live, потом локальный TOTP."""
-    try:
-        req = urllib.request.Request(
-            f"https://2fa.live/tok/{secret}",
-            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
-                     "Accept": "application/json"})
-        return json.loads(urllib.request.urlopen(req, timeout=12).read().decode())["token"]
-    except Exception:
-        return totp(secret)
+    """TOTP локально. Внешний 2fa.live — только при явном GPTDESK_2FA_LIVE=1.
+
+    Отправлять 2FA-секрет третьей стороне по умолчанию нельзя: это утечка.
+    """
+    if os.environ.get("GPTDESK_2FA_LIVE") == "1":
+        try:
+            req = urllib.request.Request(
+                f"https://2fa.live/tok/{secret}",
+                headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
+                         "Accept": "application/json"})
+            return json.loads(urllib.request.urlopen(req, timeout=12).read().decode())["token"]
+        except Exception:
+            pass
+    return totp(secret)
 
 
 def load_state():
