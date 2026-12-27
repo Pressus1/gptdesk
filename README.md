@@ -102,6 +102,18 @@ systemctl --user enable --now gptdesk-refresh.timer
 | `CDP_PORT` | `9336` | CDP-порт Chrome для сбора лимитов |
 | `GPTDESK_RESTART` | `1` | `0` — не перезапускать ChatGPT после входа |
 | `GPTDESK_2FA_LIVE` | `0` | `1` — разрешить отправку TOTP на 2fa.live (по умолчанию локально) |
+| `GPTDESK_SWITCH_AT_USED` | `95` | порог переключения: % использования 5-часового лимита, при котором берётся следующий аккаунт |
+| `GPTDESK_SWITCH_STRATEGY` | `best` | `best` — наибольший остаток квоты; `consume-first` — у кого недельный лимит сбросится раньше |
+| `GPTDESK_TOKENS` | `<каталог>/tokens.tsv` | refresh-токены для чистого HTTP-пути лимитов (без Chrome) |
+
+## Чистый HTTP-путь лимитов
+
+Если в `tokens.tsv` есть refresh-токен аккаунта, лимиты берутся без headless-Chrome:
+`auth.openai.com/oauth/token` → `chatgpt.com/backend-api/wham/usage` (~2 с вместо
+10–20 с на тяжёлом сайте). Токены ротируются — преемник сохраняется обратно.
+`tokens.tsv` засевается из `~/.codex/auth.json` (десктоп-аккаунт Codex) при первом
+проходе; для остальных аккаунтов файл можно дополнить вручную. Без токена — запасной
+путь через вход в Chrome.
 
 ## Ограничения
 
