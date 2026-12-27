@@ -18,7 +18,6 @@
 """
 import asyncio
 import base64
-import datetime
 import fcntl
 import hashlib
 import hmac
