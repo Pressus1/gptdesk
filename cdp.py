@@ -66,14 +66,16 @@ class CDP:
         i = self.mid
         msg = json.dumps({"id": i, "method": method, "params": params or {}})
         await self.ws.send(msg)
+        tries = 0
         while True:
             try:
-                m = json.loads(await asyncio.wait_for(self.ws.recv(), 30))
+                m = json.loads(await asyncio.wait_for(self.ws.recv(), 60))
             except (asyncio.TimeoutError, OSError, Exception) as e:
                 if type(e).__name__ in ("TimeoutError", "ConnectionClosed", "ConnectionClosedOK", "ConnectionClosedError") or isinstance(e, OSError):
-                    if not retry:
+                    tries += 1
+                    if not retry or tries > 3:
                         raise
-                    print("WS_RETRY", method, type(e).__name__, flush=True)
+                    print("WS_RETRY", method, type(e).__name__, f"try={tries}", flush=True)
                     await self.reconnect()
                     await self.ws.send(msg)
                     continue
@@ -189,7 +191,7 @@ STATE_JS = """
     code: !!q('input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]'),
     inputs: [...document.querySelectorAll('input')].map(i => i.type + '|' + (i.name || '') + '|' + (i.placeholder || '')),
     buttons: [...document.querySelectorAll('button')].map(b => (b.innerText || '').trim()).filter(Boolean).slice(0, 12),
-    body: document.body.innerText.slice(0, 500)
+    body: ((document.body && document.body.innerText) || '').slice(0, 500)
   };
 })()
 """
@@ -264,21 +266,32 @@ async def do_limits(cdp):
 
 USAGE_JS = """
 (async () => {
-  const s = await (await fetch('/api/auth/session')).json();
+  const jget = async (url, opts) => {
+    try {
+      const r = await fetch(url, opts);
+      const ct = r.headers.get('content-type') || '';
+      if (!ct.includes('json')) return { err: 'non-json ' + url + ' (' + r.status + ')' };
+      return { ok: r.ok, status: r.status, data: await r.json() };
+    } catch (e) {
+      return { err: String(e && e.message || e) };
+    }
+  };
+  const sess = await jget('/api/auth/session');
+  if (sess.err) return sess;
+  const s = sess.data || {};
   const tok = s && s.accessToken;
   if (!tok) return { err: 'no-token' };
-  const r = await fetch('/backend-api/codex/usage', { headers: { Authorization: 'Bearer ' + tok } });
-  if (r.status !== 200) return { err: 'http ' + r.status };
-  const j = await r.json();
+  const u = await jget('/backend-api/codex/usage', { headers: { Authorization: 'Bearer ' + tok } });
+  if (u.err) return u;
+  if (u.status !== 200) return { err: 'http ' + u.status };
+  const j = u.data || {};
   const rl = j.rate_limit || {};
   const p = rl.primary_window || {}, w = rl.secondary_window || {};
   let sub = null;
   const aid = s.account && s.account.id;
   if (aid) {
-    try {
-      const r2 = await fetch('/backend-api/subscriptions?account_id=' + aid, { headers: { Authorization: 'Bearer ' + tok } });
-      if (r2.ok) sub = await r2.json();
-    } catch (e) {}
+    const r2 = await jget('/backend-api/subscriptions?account_id=' + aid, { headers: { Authorization: 'Bearer ' + tok } });
+    if (!r2.err && r2.ok) sub = r2.data;
   }
   const ent = (sub && sub.entitlement) || null;
   return {

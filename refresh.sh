@@ -67,7 +67,7 @@ done
   --user-data-dir="$PROFILE" --remote-debugging-port="$PORT" \
   --no-first-run --no-default-browser-check --disable-gpu \
   --noerrdialogs --disable-dev-shm-usage $CHROME_EXTRA_ARGS about:blank \
-  >> "$LOG" 2>&1 &
+  >> "$LOG" 2>&1 9>&- &
 CPID=$!
 
 READY=0
@@ -86,7 +86,7 @@ if [ "$READY" -ne 1 ]; then
   exit 1
 fi
 
-CDP_PORT="$PORT" timeout -k 30 "$TIMEOUT_SEC" python3 "$(dirname "$0")/cdp.py" usage >> "$LOG" 2>&1
+CDP_PORT="$PORT" timeout -k 30 "$TIMEOUT_SEC" python3 "$(dirname "$0")/cdp.py" usage >> "$LOG" 2>&1 9>&-
 RC=$?
 
 kill "$CPID" 2>/dev/null
