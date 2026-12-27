@@ -34,6 +34,8 @@ import time
 import urllib.parse
 import urllib.request
 
+import cdp  # тот же каталог: чистый HTTP-путь лимитов по refresh-токену
+
 DESKTOP_PORT = int(os.environ.get("DESKTOP_CDP_PORT", "9335"))
 DIR = os.environ.get("GPTDESK_DIR", os.path.expanduser("~/.local/share/chatgpt-limits"))
 ACCOUNTS_TSV = os.environ.get("GPTDESK_ACCOUNTS", os.path.join(DIR, "accounts.tsv"))
@@ -41,6 +43,13 @@ STATE_JSON = os.environ.get("GPTDESK_STATE", os.path.join(DIR, "gptdesk-state.js
 AUTH_JSON = os.path.expanduser(os.environ.get("GPTDESK_AUTH_JSON", "~/.codex/auth.json"))
 BROWSER_PORTS = [int(os.environ.get("GPTDESK_HEADLESS_PORT", "9334")),
                  int(os.environ.get("OAUTH_CDP_PORT", "9222")), 9333]
+
+# Порог переключения: менять аккаунт, когда 5-часовой лимит использован на N%
+# (не ждём полного исчерпания — часть квоты иначе пропадает). Стратегия выбора:
+#   best          — аккаунт с наибольшим остатком 5-часового лимита;
+#   consume-first — аккаунт, у кого недельный лимит сбросится раньше (квота не сгорит).
+SWITCH_AT_USED = float(os.environ.get("GPTDESK_SWITCH_AT_USED", "95"))
+SWITCH_STRATEGY = os.environ.get("GPTDESK_SWITCH_STRATEGY", "best").strip().lower()
 
 
 def runtime_dir():
@@ -253,7 +262,9 @@ def otp_code(secret):
                 f"https://2fa.live/tok/{secret}",
                 headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
                          "Accept": "application/json"})
-            return json.loads(urllib.request.urlopen(req, timeout=12).read().decode())["token"]
+            tok = json.loads(urllib.request.urlopen(req, timeout=12).read().decode())["token"]
+            if isinstance(tok, str) and tok.strip().isdigit() and len(tok.strip()) == 6:
+                return tok.strip()
         except Exception:
             pass
     return totp(secret)
@@ -767,7 +778,13 @@ USAGE_JS = """(async () => { try {
 
 
 async def usage_for(email):
-    """Лимиты аккаунта через безголовый Chrome, десктоп не трогаем."""
+    """Лимиты аккаунта: сначала чистый HTTP по refresh-токену, затем безголовый Chrome."""
+    tok = cdp.load_tokens().get(email.casefold())
+    if tok:
+        u = cdp.http_usage(email, tok)
+        if not u.get("err"):
+            return u
+        print(f"HTTP_FALLBACK {email}: {u['err']}", flush=True)
     ensure_headless()
     ws = headless_ws()
     if not ws:
@@ -939,42 +956,50 @@ async def do_next(guard=None):
         return False
     banned = banned_set()
     cur = await desktop_email()
-    idx = next((i for i, a in enumerate(accounts) if a["email"] == cur), -1)
-    for step in range(1, len(accounts) + 1):
-        cand = accounts[(idx + step) % len(accounts)]
-        if cand["email"] == cur:
+    # Замеряем всех кандидатов и выбираем по стратегии (порог SWITCH_AT_USED).
+    cands = []
+    for a in accounts:
+        if a["email"] == cur or a["email"] in banned:
             continue
-        if cand["email"] in banned:
-            print("пропускаю (бан):", cand["email"], flush=True)
-            continue
-        u = await usage_for(cand["email"])
+        u = await usage_for(a["email"])
         used = u.get("five_h_used")
-        if u.get("reached") or (isinstance(used, int) and used >= 100):
-            print(f"пропускаю (лимит 5ч исчерпан, сброс {fmt_reset(u.get('five_h_reset_s'))}):",
-                  cand["email"], flush=True)
-            continue
-        if u.get("err"):
+        if u.get("err") or not isinstance(used, (int, float)):
             # Любая ошибка замера (нет входа, нет CDP, таймаут) — пропускаем кандидата.
-            print(f"пропускаю ({u.get('err')}):", cand["email"], flush=True)
+            print(f"пропускаю ({u.get('err') or 'нет данных'}):", a["email"], flush=True)
             continue
-        return await do_switch(cand["email"], guard=guard)
-    print("свободных аккаунтов нет")
-    return False
+        if used >= SWITCH_AT_USED:
+            print(f"пропускаю (5ч использовано {used:g}% ≥ {SWITCH_AT_USED:g}%, "
+                  f"сброс {fmt_reset(u.get('five_h_reset_s'))}):", a["email"], flush=True)
+            continue
+        cands.append((a, u))
+    if not cands:
+        print("свободных аккаунтов нет")
+        return False
+    if SWITCH_STRATEGY == "consume-first":
+        # Сжигать первым того, у кого недельный лимит сбросится раньше.
+        best = min(cands, key=lambda cu: (cu[1].get("week_reset_s") is None,
+                                          cu[1].get("week_reset_s") or 0))[0]
+    else:
+        # best: наибольший остаток 5-часового лимита, при равенстве — недельного.
+        best = max(cands, key=lambda cu: (-(cu[1].get("five_h_used") or 0),
+                                          -(cu[1].get("week_used") or 0)))[0]
+    print(f"стратегия {SWITCH_STRATEGY}: выбираю {best['email']}", flush=True)
+    return await do_switch(best["email"], guard=guard)
 
 
 async def do_watch(interval, guard=None):
-    """Каждые interval секунд: если 5-часовой лимит десктоп-аккаунта исчерпан — next."""
-    print(f"watch: проверка каждые {interval} с (Ctrl+C — выход)", flush=True)
+    """Каждые interval секунд: если 5-часовой лимит на пороге SWITCH_AT_USED — next."""
+    print(f"watch: проверка каждые {interval} с, порог {SWITCH_AT_USED:g}% (Ctrl+C — выход)", flush=True)
     while True:
         try:
             cur = await desktop_email()
             u = await usage_for(cur) if cur else {"err": "no-account"}
             used = u.get("five_h_used")
-            reached = u.get("reached") or (isinstance(used, int) and used >= 100)
+            reached = u.get("reached") or (isinstance(used, (int, float)) and used >= SWITCH_AT_USED)
             print(time.strftime("%H:%M:%S"), cur, "5h использовано:", used,
                   "сброс:", fmt_reset(u.get("five_h_reset_s")), "allowed:", u.get("allowed"), flush=True)
             if reached or u.get("err") in ("no-token", "http 401"):
-                print("лимит исчерпан -> следующий аккаунт", flush=True)
+                print(f"лимит на пороге {SWITCH_AT_USED:g}% -> следующий аккаунт", flush=True)
                 await do_next(guard)
         except Exception as e:
             # Ошибка одного круга не должна убивать цикл автопереключения.

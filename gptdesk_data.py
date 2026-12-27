@@ -66,6 +66,7 @@ class Account:
     limits: tuple
     live: bool = False
     plan: str = ''
+    reason: str = ''  # причина, почему данные устарели (сбой замера)
 
     @property
     def key(self):
@@ -100,7 +101,9 @@ def snapshots(root=ROOT):
                 if field=='week' and not at and stamp and days:
                     at = stamp + days*86400
             pair.append(Limit(pct,at,approx))
-        accounts[mail.casefold()] = Account(mail,stamp,tuple(pair),False,str(entry.get('plan') or ''))
+        reason = str(entry.get('stale_reason') or entry.get('error') or '')
+        accounts[mail.casefold()] = Account(mail,stamp,tuple(pair),False,
+                                            str(entry.get('plan') or ''),reason)
     return accounts
 
 

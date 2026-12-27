@@ -10,6 +10,10 @@ from datetime import datetime
 import cairo
 import gi
 import gptdesk_profiles as profiles
+
+# Порог авто-переключения (та же env-переменная, что в gptdesk.py):
+# переключаемся, когда остаток 5-часового лимита опускается ниже этого значения.
+SWITCH_LEFT = 100 - float(os.environ.get("GPTDESK_SWITCH_AT_USED", "95"))
 from gptdesk_add_dialog import AddAccountDialog
 gi.require_version('Gtk','4.0')
 from gi.repository import Gtk, Gdk, GLib, Pango
@@ -283,6 +287,9 @@ class Card:
             dt=datetime.fromtimestamp(at)
             old=now-at>3600
             status=('Устарело · ' if old else 'Данные на ')+dt.strftime('%d.%m %H:%M' if old else '%H:%M')
+            # Причина сбоя замера — чтобы «устарело» объяснялось, а не висело безимя.
+            if old and getattr(self.row,'reason',''):
+                status+=' · '+self.row.reason[:48]
         if getattr(self,'slim',False) and self.active:status=status.removeprefix('Данные на ')
         if self.stamp.get_label()!=status:self.stamp.set_label(status)
 
@@ -784,23 +791,23 @@ class Desk:
         # Единый синхронный цикл: все аккаунты (включая текущий) обновляются одним проходом.
         if due and not self.busy and not self.all_running and not self.auto and not self.add_cancel:
             self.refresh_all()
-        # Авто-переключение: когда текущий 5-часовой лимит исчерпан — следующий годный.
+        # Авто-переключение: когда остаток 5-часового лимита опускается ниже порога — следующий годный.
         # Аварийный стоп: файл PAUSE_SWITCH в каталоге программы запрещает любые переключения.
         if (not self.busy and not self.auto and not self.all_running and not self.add_cancel
                 and self.key and clock>=self.next_auto and not switching_paused()):
             row=self.rows.get(self.key)
-            if row and (row.limits[0].expired(now) or (row.limits[0].left is not None and row.limits[0].left<=0)):
+            if row and (row.limits[0].expired(now) or (row.limits[0].left is not None and row.limits[0].left<=SWITCH_LEFT)):
                 if self.has_candidate(now):self.auto_next()
         if clock>=self.next_profiles and not self.add_cancel:self.sync_profiles()
         return True
 
     def has_candidate(self,now):
-        """Есть ли аккаунт с остатком 5-часового лимита — куда переключаться."""
+        """Есть ли аккаунт с запасом 5-часового лимита (выше порога) — куда переключаться."""
         for key,row in self.rows.items():
             if key==self.key:continue
             five=row.limits[0]
             if five.left is None or five.expired(now):continue
-            if five.left>0:return True
+            if five.left>SWITCH_LEFT:return True
         return False
 
     def refresh_all(self):
@@ -845,7 +852,7 @@ class Desk:
         self.auto=True
         self.auto_at=time.monotonic()
         self.working(True)
-        self.message('5-часовой лимит исчерпан · переключаем на следующий годный')
+        self.message(f'5-часовой лимит на пороге ({SWITCH_LEFT:g}% остаток) · переключаем на следующий годный')
         def run():
             try:
                 code=subprocess.run([sys.executable,str(ROOT/'gptdesk.py'),'next'],

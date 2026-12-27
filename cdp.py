@@ -26,6 +26,12 @@ DATA_DIR = os.environ.get("GPTDESK_DIR", HERE)
 ACCOUNTS_TSV = os.environ.get("GPTDESK_ACCOUNTS", os.path.join(DATA_DIR, "accounts.tsv"))
 RESULTS_TSV = os.environ.get("GPTDESK_RESULTS", os.path.join(DATA_DIR, "results.tsv"))
 LIMITS_JSON = os.environ.get("GPTDESK_LIMITS", os.path.join(DATA_DIR, "limits.json"))
+TOKENS_TSV = os.environ.get("GPTDESK_TOKENS", os.path.join(DATA_DIR, "tokens.tsv"))
+CODEX_AUTH = os.path.expanduser("~/.codex/auth.json")
+OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
+# Публичный OAuth-клиент Codex CLI — тот же, что использует сам десктоп.
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 
 import websockets
 
@@ -65,10 +71,10 @@ class CDP:
         self.mid += 1
         i = self.mid
         msg = json.dumps({"id": i, "method": method, "params": params or {}})
-        await self.ws.send(msg)
         tries = 0
         while True:
             try:
+                await self.ws.send(msg)
                 m = json.loads(await asyncio.wait_for(self.ws.recv(), 60))
             except (asyncio.TimeoutError, OSError, Exception) as e:
                 if type(e).__name__ in ("TimeoutError", "ConnectionClosed", "ConnectionClosedOK", "ConnectionClosedError") or isinstance(e, OSError):
@@ -77,7 +83,6 @@ class CDP:
                         raise
                     print("WS_RETRY", method, type(e).__name__, f"try={tries}", flush=True)
                     await self.reconnect()
-                    await self.ws.send(msg)
                     continue
                 raise
             if m.get("id") == i:
@@ -221,15 +226,20 @@ async def do_login(cdp, email, password, secret, clear_cookies=None):
             await asyncio.sleep(7)
             continue
         if info["code"]:
-            try:
-                req = urllib.request.Request(
-                    f"https://2fa.live/tok/{secret}",
-                    headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
-                             "Accept": "application/json"})
-                raw = urllib.request.urlopen(req, timeout=15).read().decode()
-                code = json.loads(raw)["token"]
-            except Exception as e:
-                print("2FA_LOCAL_FALLBACK", type(e).__name__, flush=True)
+            code = None
+            if os.environ.get("GPTDESK_2FA_LIVE") == "1":
+                try:
+                    req = urllib.request.Request(
+                        f"https://2fa.live/tok/{secret}",
+                        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+                                 "Accept": "application/json"})
+                    raw = urllib.request.urlopen(req, timeout=15).read().decode()
+                    tok = json.loads(raw)["token"]
+                    if isinstance(tok, str) and tok.strip().isdigit() and len(tok.strip()) == 6:
+                        code = tok.strip()
+                except Exception as e:
+                    print("2FA_LIVE_FAIL", type(e).__name__, flush=True)
+            if code is None:
                 code = totp_local(secret)
             sel = "input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]"
             ok = await cdp.eval(f"({SET_VALUE_JS})('{sel}', {json.dumps(code)})")
@@ -276,29 +286,58 @@ USAGE_JS = """
       return { err: String(e && e.message || e) };
     }
   };
+  // Классификация окна по ДЛИТЕЛЬНОСТИ, а не по позиции primary/secondary:
+  // Codex теперь может вернуть только недельное окно в primary_window.
+  const kind = (w, fb) => {
+    if (!w || typeof w !== 'object') return fb;
+    const s = w.limit_window_seconds ?? w.window_seconds;
+    const m = w.window_duration_mins ?? w.windowDurationMins;
+    if (typeof s === 'number' && !Number.isNaN(s)) {
+      if (s === 5 * 3600) return 'five';
+      if (s === 7 * 86400) return 'week';
+    }
+    if (typeof m === 'number' && !Number.isNaN(m)) {
+      if (m === 300) return 'five';
+      if (m === 10080) return 'week';
+    }
+    return fb;
+  };
   const sess = await jget('/api/auth/session');
   if (sess.err) return sess;
   const s = sess.data || {};
   const tok = s && s.accessToken;
   if (!tok) return { err: 'no-token' };
-  const u = await jget('/backend-api/codex/usage', { headers: { Authorization: 'Bearer ' + tok } });
+  const opts = { headers: { Authorization: 'Bearer ' + tok } };
+  let u = await jget('/backend-api/codex/usage', opts);
+  if (u.err || u.status !== 200) {
+    // Запасной маршрут, который использует сам Codex.
+    const u2 = await jget('/backend-api/wham/usage', opts);
+    if (!u2.err && u2.status === 200) u = u2;
+  }
   if (u.err) return u;
   if (u.status !== 200) return { err: 'http ' + u.status };
   const j = u.data || {};
   const rl = j.rate_limit || {};
-  const p = rl.primary_window || {}, w = rl.secondary_window || {};
+  let five = null, week = null;
+  for (const [w, fb] of [[rl.primary_window, 'five'], [rl.secondary_window, 'week']]) {
+    if (kind(w, fb) === 'five') five = w || five; else week = w || week;
+  }
+  five = five || {}; week = week || {};
+  const rc = j.rate_limit_reset_credits || j.credits || null;
+  const credits = rc && (rc.available_count ?? rc.availableCount);
   let sub = null;
   const aid = s.account && s.account.id;
   if (aid) {
-    const r2 = await jget('/backend-api/subscriptions?account_id=' + aid, { headers: { Authorization: 'Bearer ' + tok } });
+    const r2 = await jget('/backend-api/subscriptions?account_id=' + aid, opts);
     if (!r2.err && r2.ok) sub = r2.data;
   }
   const ent = (sub && sub.entitlement) || null;
   return {
     email: j.email, plan: j.plan_type,
-    five_h_used: p.used_percent, five_h_reset_s: p.reset_after_seconds,
-    week_used: w.used_percent, week_reset_s: w.reset_after_seconds,
+    five_h_used: five.used_percent, five_h_reset_s: five.reset_after_seconds,
+    week_used: week.used_percent, week_reset_s: week.reset_after_seconds,
     allowed: rl.allowed,
+    reset_credits: typeof credits === 'number' ? credits : null,
     sub_renews: ent ? ent.renews_at : null,
     sub_plan: ent ? ent.subscription_plan : j.plan_type
   };
@@ -328,35 +367,135 @@ def fmt_reset(sec):
     return f"{h}ч {m}м"
 
 
-async def one_account(cdp, email, password, secret, banned):
-    """Вернуть (line, row) для одного аккаунта."""
-    if email in banned:
-        return f"бан\t{email}", {"email": email, "banned": True}
-    ok = await do_login(cdp, email, password, secret)
-    if not ok:
-        body = (await cdp.eval("document.body.innerText") or "").lower()
-        if any(k in body for k in ("deactivat", "authentication error")):
-            return f"бан\t{email}", {"email": email, "banned": True}
-    u = {"err": "login-fail"}
-    if ok:
-        # Страница могла уйти в момент замера — один повтор с новой навигацией.
-        for attempt in (0, 1):
-            try:
-                u = await cdp.eval(USAGE_JS) or {"err": "no-usage"}
-                break
-            except Exception as e:
-                print("USAGE_RETRY", attempt, type(e).__name__, str(e)[:120], flush=True)
-                if attempt:
-                    u = {"err": f"{type(e).__name__}: {str(e)[:60]}"}
-                    break
-                try:
-                    await nav(cdp, "https://chatgpt.com/", 7)
-                except Exception:
-                    await cdp.reconnect()
-                    await nav(cdp, "https://chatgpt.com/", 7)
-    print(json.dumps(u, ensure_ascii=False), flush=True)
-    if u.get("err"):
-        return f"ошибка\t{email}\t{u['err']}", {"email": email, "banned": False, "error": u["err"]}
+# --- Чистый HTTP-путь (без Chrome): refresh-token -> access token -> wham/usage ---
+
+def load_tokens():
+    """email -> refresh_token из tokens.tsv."""
+    out = {}
+    try:
+        with open(TOKENS_TSV) as f:
+            for l in f:
+                parts = l.rstrip("\n").split("\t")
+                if len(parts) >= 2 and "@" in parts[0]:
+                    out[parts[0].strip().casefold()] = parts[1].strip()
+    except OSError:
+        pass
+    return out
+
+
+def save_token(email, refresh_token):
+    """Обновить/дописать строку токена (refresh-токены ротируются)."""
+    rows = load_tokens()
+    rows[email.casefold()] = refresh_token
+    tmp = TOKENS_TSV + ".tmp"
+    with open(tmp, "w") as f:
+        for e, t in rows.items():
+            f.write(f"{e}\t{t}\n")
+    os.replace(tmp, TOKENS_TSV)
+    try:
+        os.chmod(TOKENS_TSV, 0o600)
+    except OSError:
+        pass
+
+
+def bootstrap_tokens():
+    """Засеять tokens.tsv из ~/.codex/auth.json (десктоп-аккаунт Codex)."""
+    try:
+        with open(CODEX_AUTH) as f:
+            d = json.load(f)
+        tok = (d.get("tokens") or {}).get("refresh_token")
+        idt = (d.get("tokens") or {}).get("id_token") or ""
+    except (OSError, ValueError):
+        return
+    if not tok or not idt:
+        return
+    parts = idt.split(".")
+    if len(parts) < 2:
+        return
+    seg = parts[1]
+    seg += "=" * ((4 - len(seg) % 4) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(seg))
+    except ValueError:
+        return
+    email = str(claims.get("email") or "").strip()
+    if not email:
+        return
+    if email.casefold() not in load_tokens():
+        save_token(email, tok)
+
+
+def parse_usage_json(j):
+    """Разбор wham/usage — та же форма, что отдаёт USAGE_JS.
+
+    Окна классифицируются по длительности (limit_window_seconds), а не по
+    позиции primary/secondary: Codex может вернуть недельное окно в primary.
+    """
+    rl = j.get("rate_limit") or {}
+
+    def kind(w, fb):
+        if not isinstance(w, dict):
+            return fb
+        s = w.get("limit_window_seconds", w.get("window_seconds"))
+        m = w.get("window_duration_mins", w.get("windowDurationMins"))
+        if isinstance(s, (int, float)) and not isinstance(s, bool):
+            if s == 5 * 3600:
+                return "five"
+            if s == 7 * 86400:
+                return "week"
+        if isinstance(m, (int, float)) and not isinstance(m, bool):
+            if m == 300:
+                return "five"
+            if m == 10080:
+                return "week"
+        return fb
+
+    five = week = None
+    for w, fb in ((rl.get("primary_window"), "five"), (rl.get("secondary_window"), "week")):
+        if kind(w, fb) == "five":
+            five = w or five
+        else:
+            week = w or week
+    five = five or {}
+    week = week or {}
+    rc = j.get("rate_limit_reset_credits") or j.get("credits") or None
+    credits = rc.get("available_count", rc.get("availableCount")) if isinstance(rc, dict) else None
+    return {"email": j.get("email"), "plan": j.get("plan_type"),
+            "five_h_used": five.get("used_percent"), "five_h_reset_s": five.get("reset_after_seconds"),
+            "week_used": week.get("used_percent"), "week_reset_s": week.get("reset_after_seconds"),
+            "allowed": rl.get("allowed"),
+            "reset_credits": credits if isinstance(credits, (int, float)) else None,
+            "sub_renews": None, "sub_plan": j.get("plan_type")}
+
+
+def http_usage(email, refresh_token):
+    """Лимиты по refresh-токену за пару запросов, без headless-Chrome."""
+    body = json.dumps({"client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token",
+                       "refresh_token": refresh_token}).encode()
+    req = urllib.request.Request(OAUTH_TOKEN_URL, data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            auth = json.load(r)
+    except Exception as e:
+        return {"err": f"oauth {type(e).__name__}: {str(e)[:60]}"}
+    new_rt = auth.get("refresh_token")
+    if new_rt and new_rt != refresh_token:
+        save_token(email, new_rt)  # ротация: сохраняем преемника
+    at = auth.get("access_token")
+    if not at:
+        return {"err": "oauth no-access-token"}
+    req2 = urllib.request.Request(WHAM_USAGE_URL, headers={"Authorization": "Bearer " + at})
+    try:
+        with urllib.request.urlopen(req2, timeout=15) as r:
+            j = json.load(r)
+    except Exception as e:
+        return {"err": f"usage {type(e).__name__}: {str(e)[:60]}"}
+    return parse_usage_json(j)
+
+
+def usage_row(email, u):
+    """Собрать (line, row) из результата замера — общий для HTTP и Chrome."""
     observed = time.time()
     def left(used):
         return 100 - used if type(used) in (float,int) and 0 <= used <= 100 else None
@@ -380,6 +519,7 @@ async def one_account(cdp, email, password, secret, banned):
            "five_h_reset_at": deadline(u.get("five_h_reset_s")),
            "week_reset_at": deadline(week_seconds),
            "week_reset_days": wrd, "sub_end_days": sub_days, "sub_end_date": sub_date,
+           "reset_credits": u.get("reset_credits"),
            "plan": u.get("sub_plan") or u.get("plan")}
     line = (f"ok\t{email}\t5h осталось {five}% (reset через {fmt_reset(u.get('five_h_reset_s'))})"
             f"\tнеделя осталось {week}% (сброс через {wrd} дн)"
@@ -388,7 +528,58 @@ async def one_account(cdp, email, password, secret, banned):
     return line, row
 
 
+async def one_account(cdp, email, password, secret, banned):
+    """Вернуть (line, row) для одного аккаунта."""
+    if email in banned:
+        return f"бан\t{email}", {"email": email, "banned": True}
+    # 1) Чистый HTTP-путь по refresh-токену — без Chrome, ~2 с.
+    tok = load_tokens().get(email.casefold())
+    if tok:
+        u = http_usage(email, tok)
+        if not u.get("err"):
+            return usage_row(email, u)
+        print("HTTP_FALLBACK", email, u["err"], flush=True)
+    # 2) Запасной путь: вход через headless-Chrome.
+    ok = await do_login(cdp, email, password, secret)
+    if not ok:
+        body = (await cdp.eval("document.body.innerText") or "").lower()
+        if any(k in body for k in ("deactivat", "authentication error")):
+            return f"бан\t{email}", {"email": email, "banned": True}
+    u = {"err": "login-fail"}
+    if ok:
+        # Замеры делаем на лёгкой same-origin странице (/api/auth/session — JSON,
+        # ~1 с), а не в тяжёлом SPA chatgpt.com: относительные fetch() внутри
+        # USAGE_JS всё равно бьют в тот же origin с теми же куками.
+        LIGHT_URL = "https://chatgpt.com/api/auth/session"
+        try:
+            await nav(cdp, LIGHT_URL, 3)
+        except Exception:
+            await cdp.reconnect()
+            await nav(cdp, LIGHT_URL, 3)
+        # Страница могла уйти в момент замера — один повтор с новой навигацией.
+        for attempt in (0, 1):
+            try:
+                u = await cdp.eval(USAGE_JS) or {"err": "no-usage"}
+                break
+            except Exception as e:
+                print("USAGE_RETRY", attempt, type(e).__name__, str(e)[:120], flush=True)
+                if attempt:
+                    u = {"err": f"{type(e).__name__}: {str(e)[:60]}"}
+                    break
+                try:
+                    await nav(cdp, LIGHT_URL, 3)
+                except Exception:
+                    await cdp.reconnect()
+                    await nav(cdp, LIGHT_URL, 3)
+    print(json.dumps(u, ensure_ascii=False), flush=True)
+    if u.get("err"):
+        return (f"ошибка\t{email}\t{u['err']}",
+                {"email": email, "banned": False, "error": u["err"], "stale_reason": u["err"]})
+    return usage_row(email, u)
+
+
 async def do_usage(cdp):
+    bootstrap_tokens()  # seeds tokens.tsv from ~/.codex/auth.json (desktop account)
     banned = set()
     try:
         with open(RESULTS_TSV) as f:
@@ -417,18 +608,21 @@ async def do_usage(cdp):
             line, row = await one_account(cdp, email, password, secret, banned)
         except Exception as e:
             line = f"ошибка\t{email}\t{type(e).__name__}: {str(e)[:80]}"
-            row = {"email": email, "banned": False, "error": str(e)[:120]}
+            row = {"email": email, "banned": False, "error": str(e)[:120],
+                   "stale_reason": f"{type(e).__name__}: {str(e)[:80]}"}
         old = previous.get(email) or {}
         if row.get("five_h_left") is None and not row.get("banned") and old.get("five_h_left") is not None:
             keep = dict(old)
             keep.pop("error", None)
             keep["email"] = email
             keep["stale"] = True
+            keep["stale_reason"] = row.get("stale_reason") or row.get("error") or "нет ответа"
             line = f"устарело\t{email}\t{row.get('error') or 'нет ответа'}"
             row = keep
         elif row.get("five_h_left") is not None:
             row["observed_at"] = captured  # синхронная отметка времени
             row.pop("stale", None)
+            row.pop("stale_reason", None)
         print(line, flush=True)
         results.append(line)
         rows.append(row)
