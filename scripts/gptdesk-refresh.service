@@ -1,0 +1,13 @@
+[Unit]
+Description=GPTdesk — обновление лимитов ChatGPT/Codex
+Documentation=https://github.com/USER/gptdesk
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Правьте пути под себя, если программа лежит в другом месте.
+WorkingDirectory=%h/.local/share/chatgpt-limits
+ExecStart=/usr/bin/bash %h/.local/share/chatgpt-limits/refresh.sh
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,12 @@
+# Зависимости для Ubuntu 22.04 / 24.04 (apt)
+# Установка:  bash scripts/install-deps.sh
+python3
+python3-gi
+gir1.2-gtk-4.0
+python3-cairo
+python3-websockets
+google-chrome-stable
+xdotool
+iproute2
+util-linux
+curl

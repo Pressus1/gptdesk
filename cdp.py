@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""CDP-драйвер инкогнито-Chrome (отладочный порт 9222).
+
+Команды:
+  clear            — очистить cookies/cache
+  nav <url>        — перейти по адресу
+  eval <js>        — выполнить JS, напечатать результат
+  text [n]         — innerText страницы (первые n символов)
+  shot <path>      — скриншот в файл
+  login <email> <pass> <secret>   — вход в ChatGPT с 2FA через 2fa.live
+  limits           — зайти на страницы с лимитами и напечатать строки про limit/%/reset
+"""
+import asyncio
+import base64
+import datetime
+import json
+import os
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Каталог с данными можно переопределить — так программа работает и из Docker,
+# и когда данные лежат отдельно от кода.
+DATA_DIR = os.environ.get("GPTDESK_DIR", HERE)
+ACCOUNTS_TSV = os.environ.get("GPTDESK_ACCOUNTS", os.path.join(DATA_DIR, "accounts.tsv"))
+RESULTS_TSV = os.environ.get("GPTDESK_RESULTS", os.path.join(DATA_DIR, "results.tsv"))
+LIMITS_JSON = os.environ.get("GPTDESK_LIMITS", os.path.join(DATA_DIR, "limits.json"))
+
+import websockets
+
+# 9222 может занимать обычный Chrome пользователя — свой порт, явно IPv4.
+PORT = os.environ.get("CDP_PORT", "9333")
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def http_json(path):
+    with urllib.request.urlopen(BASE + path, timeout=10) as r:
+        return json.load(r)
+
+
+def page_ws():
+    for t in http_json("/json"):
+        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+            return t["webSocketDebuggerUrl"]
+    raise SystemExit(f"no page target on {PORT}")
+
+
+class CDP:
+    def __init__(self, ws, url=None):
+        self.ws = ws
+        self.url = url
+        self.mid = 0
+
+    async def reconnect(self):
+        try:
+            await self.ws.close()
+        except Exception:
+            pass
+        ws_url = page_ws()
+        self.url = ws_url
+        self.ws = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
+
+    async def send(self, method, params=None, retry=True):
+        self.mid += 1
+        i = self.mid
+        msg = json.dumps({"id": i, "method": method, "params": params or {}})
+        await self.ws.send(msg)
+        while True:
+            try:
+                m = json.loads(await asyncio.wait_for(self.ws.recv(), 30))
+            except (asyncio.TimeoutError, OSError, Exception) as e:
+                if type(e).__name__ in ("TimeoutError", "ConnectionClosed", "ConnectionClosedOK", "ConnectionClosedError") or isinstance(e, OSError):
+                    if not retry:
+                        raise
+                    print("WS_RETRY", method, type(e).__name__, flush=True)
+                    await self.reconnect()
+                    await self.ws.send(msg)
+                    continue
+                raise
+            if m.get("id") == i:
+                if "error" in m:
+                    raise RuntimeError(f"{method}: {m['error']}")
+                return m.get("result", {})
+
+    async def eval(self, expression):
+        r = await self.send("Runtime.evaluate",
+                            {"expression": expression, "returnByValue": True, "awaitPromise": True})
+        if r.get("exceptionDetails"):
+            raise RuntimeError(json.dumps(r["exceptionDetails"], ensure_ascii=False)[:400])
+        return r["result"].get("value")
+
+
+async def connect():
+    ws_url = page_ws()
+    ws = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
+    return CDP(ws, url=ws_url)
+
+
+OPENAI_COOKIE_DOMAINS = ("chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com")
+
+
+def _protected_ports():
+    ports = {"9222"}
+    env_p = os.environ.get("OAUTH_CDP_PORT", "").strip()
+    if env_p.isdigit():
+        ports.add(env_p)
+    return ports
+
+
+def _is_protected_cdp(cdp):
+    """True если подключение идёт к основному Chrome пользователя (9222 / OAUTH_CDP_PORT)."""
+    protected = _protected_ports()
+    url = getattr(cdp, "url", None) or ""
+    if url:
+        for p in protected:
+            if f":{p}/" in url or url.endswith(f":{p}"):
+                return True
+        return False
+    # Fallback: check remote address port of the websocket, or module PORT
+    try:
+        ra = getattr(cdp.ws, "remote_address", None)
+        if ra and len(ra) >= 2 and str(ra[1]) in protected:
+            return True
+    except Exception:
+        pass
+    return str(PORT) in protected
+
+
+async def clear_site_cookies(cdp, domains=OPENAI_COOKIE_DOMAINS):
+    """Удалить cookies только указанных доменов (не трогая остальные сайты)."""
+    res = await cdp.send("Network.getAllCookies")
+    removed = 0
+    for ck in res.get("cookies", []):
+        dom = (ck.get("domain") or "").lstrip(".").lower()
+        if any(dom == d or dom.endswith("." + d) for d in domains):
+            params = {"name": ck["name"], "domain": ck["domain"]}
+            if ck.get("path"):
+                params["path"] = ck["path"]
+            await cdp.send("Network.deleteCookies", params)
+            removed += 1
+    return removed
+
+
+async def safe_clear_cookies(cdp, clear_all=None, clear_cache=True):
+    """На защищённом порту (основной Chrome) чистим только cookies ChatGPT/OpenAI."""
+    if _is_protected_cdp(cdp) or clear_all is False:
+        removed = await clear_site_cookies(cdp)
+        print(f"safe_clear_cookies: удалено только {removed} cookies chatgpt/openai", flush=True)
+        return
+    await cdp.send("Network.clearBrowserCookies")
+    if clear_cache:
+        await cdp.send("Network.clearBrowserCache")
+
+
+SET_VALUE_JS = """
+(sel, val) => {
+  const el = document.querySelector(sel);
+  if (!el) return null;
+  const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+  setter.call(el, val);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+  el.focus();
+  return true;
+}
+"""
+
+SUBMIT_IN_FORM_JS = """
+(sel) => {
+  const el = document.querySelector(sel);
+  const f = el && el.form;
+  if (!f) return 'noform';
+  const b = f.querySelector('button[type=submit]') || f.querySelector('button');
+  if (b) { b.click(); return 'btn:' + (b.innerText || '').trim().slice(0, 20); }
+  if (f.requestSubmit) { f.requestSubmit(); return 'req'; }
+  return 'none';
+}
+"""
+
+STATE_JS = """
+(() => {
+  const q = s => document.querySelector(s);
+  return {
+    url: location.href,
+    email: !!q('input[type=email]'),
+    pass: !!q('input[type=password]'),
+    code: !!q('input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]'),
+    inputs: [...document.querySelectorAll('input')].map(i => i.type + '|' + (i.name || '') + '|' + (i.placeholder || '')),
+    buttons: [...document.querySelectorAll('button')].map(b => (b.innerText || '').trim()).filter(Boolean).slice(0, 12),
+    body: document.body.innerText.slice(0, 500)
+  };
+})()
+"""
+
+
+async def nav(cdp, url, settle=5.0):
+    await cdp.send("Page.navigate", {"url": url})
+    await asyncio.sleep(settle)
+
+
+async def do_login(cdp, email, password, secret, clear_cookies=None):
+    await safe_clear_cookies(cdp, clear_all=clear_cookies, clear_cache=True)
+    await nav(cdp, "https://chatgpt.com", 7)
+    for step in range(14):
+        info = await cdp.eval(STATE_JS)
+        print("STEP", step, json.dumps(info, ensure_ascii=False)[:700], flush=True)
+        if info["email"]:
+            ok = await cdp.eval(f"({SET_VALUE_JS})('input[type=email]', {json.dumps(email)})")
+            sub = await cdp.eval(f"({SUBMIT_IN_FORM_JS})('input[type=email]')")
+            print("fill email:", ok, "submit:", sub, flush=True)
+            await asyncio.sleep(6)
+            continue
+        if info["pass"]:
+            ok = await cdp.eval(f"({SET_VALUE_JS})('input[type=password]', {json.dumps(password)})")
+            sub = await cdp.eval(f"({SUBMIT_IN_FORM_JS})('input[type=password]')")
+            print("fill pass:", ok, "submit:", sub, flush=True)
+            await asyncio.sleep(7)
+            continue
+        if info["code"]:
+            try:
+                req = urllib.request.Request(
+                    f"https://2fa.live/tok/{secret}",
+                    headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+                             "Accept": "application/json"})
+                raw = urllib.request.urlopen(req, timeout=15).read().decode()
+                code = json.loads(raw)["token"]
+            except Exception as e:
+                print("2FA_LOCAL_FALLBACK", type(e).__name__, flush=True)
+                code = totp_local(secret)
+            sel = "input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]"
+            ok = await cdp.eval(f"({SET_VALUE_JS})('{sel}', {json.dumps(code)})")
+            sub = await cdp.eval(f"({SUBMIT_IN_FORM_JS})('{sel}')")
+            print("fill code:", code, ok, "submit:", sub, flush=True)
+            await asyncio.sleep(8)
+            continue
+        if "authentication error" in info["body"].lower():
+            print("AUTH_ERROR_PAGE", flush=True)
+            return False
+        if "auth.openai.com" not in info["url"] and "chatgpt.com" in info["url"]:
+            return True
+        await asyncio.sleep(4)
+    return False
+
+
+BAN_KEYS = ("deactivat", "banned", "suspend", "disabled", "blocked", "violat")
+
+LIMIT_KEYS = ("limit", "%", "reset", "used", "остал", "codex")
+
+
+async def do_limits(cdp):
+    out = []
+    for u in ["https://chatgpt.com/codex", "https://chatgpt.com/usage", "https://chatgpt.com/"]:
+        await nav(cdp, u, 7)
+        txt = await cdp.eval("document.body.innerText") or ""
+        lines = [l.strip() for l in txt.splitlines() if l.strip()]
+        hits = [l for l in lines if any(k in l.lower() for k in LIMIT_KEYS)]
+        out.append((u, hits[:30]))
+        print("=== URL", u, flush=True)
+        print("\n".join(hits) or "(нет строк про лимиты)", flush=True)
+    return out
+
+
+USAGE_JS = """
+(async () => {
+  const s = await (await fetch('/api/auth/session')).json();
+  const tok = s && s.accessToken;
+  if (!tok) return { err: 'no-token' };
+  const r = await fetch('/backend-api/codex/usage', { headers: { Authorization: 'Bearer ' + tok } });
+  if (r.status !== 200) return { err: 'http ' + r.status };
+  const j = await r.json();
+  const rl = j.rate_limit || {};
+  const p = rl.primary_window || {}, w = rl.secondary_window || {};
+  let sub = null;
+  const aid = s.account && s.account.id;
+  if (aid) {
+    try {
+      const r2 = await fetch('/backend-api/subscriptions?account_id=' + aid, { headers: { Authorization: 'Bearer ' + tok } });
+      if (r2.ok) sub = await r2.json();
+    } catch (e) {}
+  }
+  const ent = (sub && sub.entitlement) || null;
+  return {
+    email: j.email, plan: j.plan_type,
+    five_h_used: p.used_percent, five_h_reset_s: p.reset_after_seconds,
+    week_used: w.used_percent, week_reset_s: w.reset_after_seconds,
+    allowed: rl.allowed,
+    sub_renews: ent ? ent.renews_at : null,
+    sub_plan: ent ? ent.subscription_plan : j.plan_type
+  };
+})()
+"""
+
+
+def totp_local(secret, step=30, digits=6):
+    """TOTP локально (запасной путь, когда 2fa.live недоступен)."""
+    import base64 as b64
+    import hashlib
+    import hmac
+    import struct
+    s = secret.strip().upper().replace(" ", "")
+    key = b64.b32decode(s + "=" * ((8 - len(s) % 8) % 8))
+    msg = struct.pack(">Q", int(time.time()) // step)
+    h = hmac.new(key, msg, hashlib.sha1).digest()
+    o = h[19] & 0x0F
+    code = (struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def fmt_reset(sec):
+    if sec is None:
+        return "?"
+    h, m = divmod(int(sec) // 60, 60)
+    return f"{h}ч {m}м"
+
+
+async def one_account(cdp, email, password, secret, banned):
+    """Вернуть (line, row) для одного аккаунта."""
+    if email in banned:
+        return f"бан\t{email}", {"email": email, "banned": True}
+    ok = await do_login(cdp, email, password, secret)
+    if not ok:
+        body = (await cdp.eval("document.body.innerText") or "").lower()
+        if any(k in body for k in ("deactivat", "authentication error")):
+            return f"бан\t{email}", {"email": email, "banned": True}
+    u = {"err": "login-fail"}
+    if ok:
+        # Страница могла уйти в момент замера — один повтор с новой навигацией.
+        for attempt in (0, 1):
+            try:
+                u = await cdp.eval(USAGE_JS) or {"err": "no-usage"}
+                break
+            except Exception as e:
+                print("USAGE_RETRY", attempt, type(e).__name__, str(e)[:120], flush=True)
+                if attempt:
+                    u = {"err": f"{type(e).__name__}: {str(e)[:60]}"}
+                    break
+                try:
+                    await nav(cdp, "https://chatgpt.com/", 7)
+                except Exception:
+                    await cdp.reconnect()
+                    await nav(cdp, "https://chatgpt.com/", 7)
+    print(json.dumps(u, ensure_ascii=False), flush=True)
+    if u.get("err"):
+        return f"ошибка\t{email}\t{u['err']}", {"email": email, "banned": False, "error": u["err"]}
+    observed = time.time()
+    def left(used):
+        return 100 - used if type(used) in (float,int) and 0 <= used <= 100 else None
+    def deadline(seconds):
+        return observed + seconds if type(seconds) in (float,int) and seconds >= 0 else None
+    five = left(u.get("five_h_used"))
+    week = left(u.get("week_used"))
+    week_seconds = u.get("week_reset_s")
+    wrd = round(week_seconds / 86400, 1) if deadline(week_seconds) is not None else None
+    sub_days = None
+    sub_date = None
+    if u.get("sub_renews"):
+        try:
+            t = datetime.datetime.fromisoformat(u["sub_renews"].replace("Z", "+00:00"))
+            sub_days = round((t.timestamp() - time.time()) / 86400, 1)
+            sub_date = t.strftime("%d.%m.%Y")
+        except ValueError:
+            pass
+    row = {"email": email, "banned": False, "five_h_left": five, "week_left": week,
+           "observed_at": observed,
+           "five_h_reset_at": deadline(u.get("five_h_reset_s")),
+           "week_reset_at": deadline(week_seconds),
+           "week_reset_days": wrd, "sub_end_days": sub_days, "sub_end_date": sub_date,
+           "plan": u.get("sub_plan") or u.get("plan")}
+    line = (f"ok\t{email}\t5h осталось {five}% (reset через {fmt_reset(u.get('five_h_reset_s'))})"
+            f"\tнеделя осталось {week}% (сброс через {wrd} дн)"
+            f"\tподписка до {sub_date} ({sub_days} дн)"
+            f"\tplan={row['plan']}")
+    return line, row
+
+
+async def do_usage(cdp):
+    banned = set()
+    try:
+        with open(RESULTS_TSV) as f:
+            for l in f:
+                if l.startswith("бан\t"):
+                    banned.add(l.split("\t")[1].strip())
+    except OSError:
+        pass
+    with open(ACCOUNTS_TSV) as f:
+        accounts = [l.rstrip("\n").split("\t") for l in f if l.strip()]
+    # Прошлые значения: если вход не удался, карточка не должна пустеть.
+    previous = {}
+    try:
+        with open(LIMITS_JSON) as f:
+            for r in (json.load(f) or {}).get("rows") or []:
+                if isinstance(r, dict) and r.get("email"):
+                    previous[r["email"]] = r
+    except (OSError, ValueError):
+        pass
+    captured = time.time()  # один общий момент для всех аккаунтов
+    results = []
+    rows = []
+    for email, password, secret in accounts:
+        print("##### ACCOUNT", email, flush=True)
+        try:
+            line, row = await one_account(cdp, email, password, secret, banned)
+        except Exception as e:
+            line = f"ошибка\t{email}\t{type(e).__name__}: {str(e)[:80]}"
+            row = {"email": email, "banned": False, "error": str(e)[:120]}
+        old = previous.get(email) or {}
+        if row.get("five_h_left") is None and not row.get("banned") and old.get("five_h_left") is not None:
+            keep = dict(old)
+            keep.pop("error", None)
+            keep["email"] = email
+            keep["stale"] = True
+            line = f"устарело\t{email}\t{row.get('error') or 'нет ответа'}"
+            row = keep
+        elif row.get("five_h_left") is not None:
+            row["observed_at"] = captured  # синхронная отметка времени
+            row.pop("stale", None)
+        print(line, flush=True)
+        results.append(line)
+        rows.append(row)
+    with open(RESULTS_TSV, "w") as f:
+        f.write("\n".join(results) + "\n")
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(LIMITS_JSON) or HERE, delete=False, encoding="utf-8") as f:
+        json.dump({"captured_at": captured, "rows": rows}, f, ensure_ascii=False, indent=1)
+    os.replace(f.name, LIMITS_JSON)
+    print("##### DONE", flush=True)
+
+
+async def do_all(cdp):
+    results = []
+    with open(ACCOUNTS_TSV) as f:
+        accounts = [l.rstrip("\n").split("\t") for l in f if l.strip()]
+    for email, password, secret in accounts:
+        print("##### ACCOUNT", email, flush=True)
+        ok = await do_login(cdp, email, password, secret)
+        body = (await cdp.eval("document.body.innerText") or "").lower()
+        banned = any(k in body for k in BAN_KEYS)
+        if not ok or banned:
+            line = f"бан\t{email}" if banned else f"вход-не-прошёл\t{email}"
+            print(line, flush=True)
+            results.append(line)
+            continue
+        hits = await do_limits(cdp)
+        summary = " | ".join(f"{u}: {'; '.join(h[:6])}" for u, h in hits if h)
+        line = f"ok\t{email}\t{summary}"
+        print(line, flush=True)
+        results.append(line)
+    with open(RESULTS_TSV, "w") as f:
+        f.write("\n".join(results) + "\n")
+    print("##### DONE", flush=True)
+
+
+async def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "text"
+    cdp = await connect()
+    if cmd == "clear":
+        if _is_protected_cdp(cdp):
+            raise SystemExit(f"Отказ: порт {PORT} — основной Chrome; Network.clearBrowserCookies заблокирован.")
+        await cdp.send("Network.clearBrowserCookies")
+        await cdp.send("Network.clearBrowserCache")
+        print("cleared")
+    elif cmd == "nav":
+        await nav(cdp, sys.argv[2], float(sys.argv[3]) if len(sys.argv) > 3 else 5.0)
+        print(await cdp.eval("location.href + ' | ' + document.title"))
+    elif cmd == "eval":
+        print(json.dumps(await cdp.eval(sys.argv[2]), ensure_ascii=False)[:4000])
+    elif cmd == "text":
+        n = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
+        print((await cdp.eval("document.body.innerText") or "")[:n])
+    elif cmd == "shot":
+        r = await cdp.send("Page.captureScreenshot", {"format": "png"})
+        open(sys.argv[2], "wb").write(base64.b64decode(r["data"]))
+        print("saved", sys.argv[2])
+    elif cmd == "login":
+        ok = await do_login(cdp, sys.argv[2], sys.argv[3], sys.argv[4])
+        print("LOGIN_OK" if ok else "LOGIN_FAIL")
+    elif cmd == "limits":
+        await do_limits(cdp)
+    elif cmd == "all":
+        await do_all(cdp)
+    elif cmd == "usage":
+        await do_usage(cdp)
+    await cdp.ws.close()
+
+
+asyncio.run(main())

@@ -1,0 +1,21 @@
+# Сбор лимитов в контейнере. Данные (accounts.tsv, limits.json) лежат на хосте.
+# GUI и переключение аккаунта десктопного ChatGPT — НА ХОСТЕ, в контейнер не входят.
+services:
+  collector:
+    build: .
+    image: gptdesk-collector:latest
+    container_name: gptdesk-collector
+    # Запуск от вашего UID/GID: limits.json остаётся доступным GUI на хосте.
+    user: "${GPTDESK_UID:-1000}:${GPTDESK_GID:-1000}"
+    # --headless=new в контейнере требует общего /dev/shm побольше
+    shm_size: "1gb"
+    security_opt:
+      - seccomp=unconfined
+    environment:
+      GPTDESK_DIR: /data
+      CDP_PORT: "9336"
+      GPTDESK_REFRESH_TIMEOUT: "1500"
+    volumes:
+      - ${GPTDESK_DATA:-~/.local/share/chatgpt-limits}:/data
+    # один проход по всем аккаунтам за запуск; запускайте по таймеру (см. README)
+    command: ["bash", "/app/refresh.sh"]

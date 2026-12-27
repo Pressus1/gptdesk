@@ -1,0 +1,27 @@
+.desk .add-backdrop { background: rgba(0,0,0,.60); }
+.desk .add-sheet {
+  background: linear-gradient(126deg, #212121, #161616 78%);
+  border: 1px solid #474747;
+  border-radius: 22px;
+  min-width: 364px;
+  padding: 23px 25px 24px;
+  box-shadow: 0 18px 62px rgba(0,0,0,.5);
+}
+.desk .add-top { margin-bottom: 23px; }
+.desk .add-title { font-size: 23px; font-weight: 650; letter-spacing: -.6px; }
+.desk .add-avatar { min-height: 38px; min-width: 38px; color: #141414; background: #f0f0f0; border-radius: 50%; }
+.desk button.add-cross { min-width: 34px; min-height: 34px; padding: 0; border-radius: 50%; color: #bbb; }
+.desk .add-caption { font-size: 14px; font-weight: 550; margin-bottom: 8px; }
+.desk entry.add-field { background: #101010; border: 1px solid #555; border-radius: 12px; font-size: 16px; padding: 6px 13px; min-height: 37px; color: white; caret-color: white; transition: border-color .16s ease, box-shadow .16s ease; }
+.desk entry.add-field:focus-within { outline: none; border-color: #e7e7e7; box-shadow: 0 0 0 3px #ffffff12; }
+.desk entry.add-field image { color: #bfbfbf; margin-right: 7px; }
+.desk entry.add-field selection { color: #111; background: white; }
+.desk entry.add-field placeholder { color: #b6b6b6; opacity: 1; }
+.desk .add-hint { color: #b7b7b7; font-size: 13px; margin-top: 10px; }
+.desk .add-actions { margin-top: 25px; }
+.desk button.add-login, .desk button.add-dismiss { font-weight: 600; font-size: 14px; border-radius: 11px; min-height: 40px; padding: 1px 15px; }
+.desk button.add-login { background: #f2f2f2; color: #111; }
+.desk button.add-login:hover { background: #ddd; }
+.desk button.add-dismiss { background: #242424; color: #eee; border: 1px solid #464646; }
+.desk button.add-dismiss:hover { background: #333; }
+.desk.no-motion entry.add-field { transition: none; }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GPTdesk
+Comment=Лимиты ChatGPT/Codex и переключение аккаунтов
+Exec=python3 %h/.local/share/chatgpt-limits/gptdesk_gui.py
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;Network;
+StartupNotify=true

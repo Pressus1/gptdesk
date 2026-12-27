@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gptdesk"
+version = "1.0.0"
+description = "Дашборд лимитов ChatGPT/Codex с авто-переключением аккаунтов (GTK4, Linux)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["websockets>=11"]
+
+# PyGObject/GTK4 и pycairo ставятся системно (apt), не через pip.
+
+[project.scripts]
+gptdesk = "gptdesk:main"

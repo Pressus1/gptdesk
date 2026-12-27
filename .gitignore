@@ -1,0 +1,43 @@
+# Секреты и личные данные — НИКОГДА не коммитить
+accounts.tsv
+accounts.json
+*.tsv
+!accounts.tsv.example
+results.tsv*
+limits.json
+gptdesk-state.json
+gptdesk-legacy-times.json
+PAUSE_SWITCH
+refresh.log
+*.log
+muse*
+desktop.png
+
+# Кэши и временное
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Бэкапы и локальные правки
+backup-*/
+*.bak
+*.bak-*
+*.orig
+
+# Окружение
+.env
+.env.*
+
+# ОС/редакторы
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
