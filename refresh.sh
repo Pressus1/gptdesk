@@ -54,14 +54,20 @@ fi
 kill_port() {
   command -v ss >/dev/null 2>&1 || return 0
   for p in $(ss -ltnp 2>/dev/null | grep ":$PORT " | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
-    kill -TERM "$p" 2>/dev/null
+    # Не трогаем чужие сервисы: гасим только Chrome/процессы этого профиля.
+    cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)
+    case "$cmd" in
+      *"$PROFILE"*|*chrome*|*chromium*) kill -TERM "$p" 2>/dev/null ;;
+    esac
   done
 }
-kill_port
-for _ in $(seq 1 10); do
-  ss -ltn 2>/dev/null | grep -q ":$PORT " || break
-  sleep 1
-done
+if command -v ss >/dev/null 2>&1; then
+  kill_port
+  for _ in $(seq 1 10); do
+    ss -ltn 2>/dev/null | grep -q ":$PORT " || break
+    sleep 1
+  done
+fi
 
 # Профиль постоянный (не --incognito): сессии аккаунтов переживают проходы,
 # поэтому повторный вход нужен только когда cookies протухли.

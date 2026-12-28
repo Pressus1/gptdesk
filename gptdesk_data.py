@@ -25,6 +25,15 @@ def read(path):
 
 
 def num(x, upper=4_102_444_800):
+    # API/старые файлы иногда отдают числа строкой ("77") — иначе значение
+    # молча теряется и карточка показывает «нет данных» вместо остатка.
+    if isinstance(x, str):
+        try:
+            x = float(x.strip())
+        except ValueError:
+            return None
+    if type(x) is bool:
+        return None
     if type(x) in (float, int) and 0 <= x <= upper:
         return x
     return None
@@ -86,7 +95,13 @@ def snapshots(root=ROOT):
         mail = str(entry.get('email') or '').strip()
         if '@' not in mail or mail.casefold() in hidden:
             continue
-        stamp = num(entry.get('observed_at')) or captured
+        stamp = num(entry.get('observed_at'))
+        if stamp is None:
+            # Строка без данных (замер упал и старых значений нет) не должна
+            # получать текущую метку: иначе карточка вечно выглядит свежей
+            # и «Устарело · причина» не показывается никогда.
+            has_data = entry.get('five_h_left') is not None or entry.get('week_left') is not None
+            stamp = captured if has_data else 0
         old = {}
         if captured and captured == legacy.get('at'):
             old = legacy.get('times',{}).get(hashlib.sha256(mail.lower().encode()).hexdigest(),{})

@@ -48,8 +48,19 @@ BROWSER_PORTS = [int(os.environ.get("GPTDESK_HEADLESS_PORT", "9334")),
 # (не ждём полного исчерпания — часть квоты иначе пропадает). Стратегия выбора:
 #   best          — аккаунт с наибольшим остатком 5-часового лимита;
 #   consume-first — аккаунт, у кого недельный лимит сбросится раньше (квота не сгорит).
-SWITCH_AT_USED = float(os.environ.get("GPTDESK_SWITCH_AT_USED", "95"))
-SWITCH_STRATEGY = os.environ.get("GPTDESK_SWITCH_STRATEGY", "best").strip().lower()
+def _switch_threshold():
+    """Порог 0..100 из env; мусор («95%», «abc») не должен ронять импорт."""
+    raw = os.environ.get("GPTDESK_SWITCH_AT_USED", "95").strip().rstrip("%").replace(",", ".")
+    try:
+        v = float(raw)
+    except ValueError:
+        return 95.0
+    return min(100.0, max(0.0, v))
+
+
+SWITCH_AT_USED = _switch_threshold()
+_raw_strategy = os.environ.get("GPTDESK_SWITCH_STRATEGY", "best").strip().lower()
+SWITCH_STRATEGY = _raw_strategy if _raw_strategy in ("best", "consume-first") else "best"
 
 
 def runtime_dir():
@@ -234,11 +245,21 @@ async def connect(ws_url):
 # ---------------------------------------------------------------- аккаунты
 def load_accounts():
     out = []
+    # Пароли и TOTP-секреты: файл должен быть только для владельца.
+    try:
+        if os.stat(ACCOUNTS_TSV).st_mode & 0o077:
+            os.chmod(ACCOUNTS_TSV, 0o600)
+    except OSError:
+        pass
     with open(ACCOUNTS_TSV) as f:
         for line in f:
-            p = line.rstrip("\n").split("\t")
+            p = line.rstrip("\r\n").split("\t")
             if len(p) >= 3 and p[0].strip():
-                out.append({"email": p[0].strip(), "password": p[1], "secret": p[2]})
+                email, password, secret = p[0].strip(), p[1], p[2]
+                # Лишние табы означают таб внутри пароля: не сдвигаем поля молча.
+                if len(p) > 3:
+                    secret = "\t".join(p[2:])
+                out.append({"email": email, "password": password, "secret": secret})
     return out
 
 
@@ -279,7 +300,8 @@ def load_state():
 
 def banned_set():
     """Аккаунты в бане: из limits.json (сайт лимитов) и из gptdesk-state.json."""
-    out = {r.get("email") for r in load_state().get("banned", []) if r.get("email")}
+    banned = load_state().get("banned") or []
+    out = {r.get("email") for r in banned if isinstance(r, dict) and r.get("email")}
     try:
         data = json.load(open(os.path.join(DIR, "limits.json")))
         out |= {r["email"] for r in data.get("rows", []) if r.get("banned") and r.get("email")}
@@ -291,7 +313,12 @@ def banned_set():
 def save_state(st):
     try:
         os.makedirs(os.path.dirname(STATE_JSON), exist_ok=True)
-        json.dump(st, open(STATE_JSON, "w"), ensure_ascii=False, indent=1)
+        # Атомарно: параллельный читатель не должен поймать обрезанный JSON
+        # (иначе load_state вернёт {} и потеряет banned/desktop_account).
+        tmp = STATE_JSON + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE_JSON)
     except Exception:
         pass
 
@@ -704,22 +731,49 @@ def headless_ws():
     return None
 
 
+HEADLESS_PID_FILE = os.path.join(runtime_dir(), "headless-chrome.pid")
+
+
 def ensure_headless():
     port = BROWSER_PORTS[0]
     if targets(port):
         return True
-    os.system(
-        "google-chrome --headless=new --incognito "
-        "--user-agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/159.0.0.0 Safari/537.36' "
-        f"--user-data-dir={shlex.quote(CHROME_PROFILE)} "
-        f"--remote-debugging-port={port} --no-first-run --no-default-browser-check about:blank "
-        ">/dev/null 2>&1 &")
+    # PID запоминаем, чтобы погасить Chrome на выходе: иначе он остаётся слушать
+    # CDP с залогиненной ChatGPT-сессией (любой локальный процесс может её забрать).
+    try:
+        proc = subprocess.Popen(
+            ["google-chrome", "--headless=new", "--incognito",
+             "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+             f"--user-data-dir={CHROME_PROFILE}",
+             f"--remote-debugging-port={port}", "--no-first-run", "--no-default-browser-check",
+             "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        with open(HEADLESS_PID_FILE, "w") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        return False
     for _ in range(20):
         time.sleep(1)
         if targets(port):
             return True
     return False
+
+
+def stop_headless():
+    """Погасить наш безголовый Chrome (порт 9334) после выхода."""
+    try:
+        pid = int(open(HEADLESS_PID_FILE).read().strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid:
+        try:
+            os.killpg(os.getpgid(pid), 15)
+        except (OSError, ProcessLookupError):
+            try: os.kill(pid, 15)
+            except OSError: pass
+    try: os.unlink(HEADLESS_PID_FILE)
+    except OSError:
+        pass
 
 
 def oauth_url_anywhere():
@@ -779,12 +833,16 @@ USAGE_JS = """(async () => { try {
 
 async def usage_for(email):
     """Лимиты аккаунта: сначала чистый HTTP по refresh-токену, затем безголовый Chrome."""
-    tok = cdp.load_tokens().get(email.casefold())
-    if tok:
-        u = cdp.http_usage(email, tok)
-        if not u.get("err"):
-            return u
-        print(f"HTTP_FALLBACK {email}: {u['err']}", flush=True)
+    try:
+        tok = cdp.load_tokens().get(email.casefold())
+        if tok:
+            u = cdp.http_usage(email, tok)
+            if not u.get("err"):
+                return u
+            print(f"HTTP_FALLBACK {email}: {u['err']}", flush=True)
+    except Exception as e:
+        # Битый tokens.tsv, недоступная запись при ротации — не роняем команду.
+        print(f"HTTP_PATH_ERR {email}: {type(e).__name__}: {str(e)[:80]}", flush=True)
     ensure_headless()
     ws = headless_ws()
     if not ws:
@@ -840,7 +898,7 @@ async def logged_in_as(email):
     # Живой ответ webview приоритетнее: файл auth.json может остаться от прошлого входа.
     if isinstance(cur, str) and cur not in ("anon", "err"):
         return cur.casefold() == email.casefold()
-    return auth_json_email() == email if cur is None else False
+    return (auth_json_email() or "").casefold() == email.casefold() if cur is None else False
 
 
 def fmt_reset(sec):
@@ -911,7 +969,7 @@ async def do_switch(target_email, verbose=True, guard=None):
 
     if ok:
         await finalize_handoff()
-    elif previous == target_email:
+    elif (previous or "").casefold() == target_email.casefold():
         print("Вход не подтверждён. Сохранённая ранее сессия не доказывает новый вход.", flush=True)
         return False
 
@@ -929,7 +987,7 @@ async def do_switch(target_email, verbose=True, guard=None):
             for pid in browser_pids(DESKTOP_PORT):
                 if desktop_main(pid):
                     guard.remember(pid)
-    elif await desktop_email() != target_email:
+    elif (await desktop_email() or "").casefold() != target_email.casefold():
         await reload_desktop()
 
     for _ in range(30):
@@ -950,20 +1008,53 @@ async def do_switch(target_email, verbose=True, guard=None):
 
 
 async def do_next(guard=None):
+    """Авто-переключение. Всегда под SWITCH_LOCK и с проверкой PAUSE_SWITCH:
+    watch и next не должны обходить аварийный стоп и пересекаться с ручным switch."""
+    if os.path.exists(os.path.join(DIR, "PAUSE_SWITCH")):
+        print("авто-переключения на паузе (PAUSE_SWITCH) — ничего не меняю", flush=True)
+        return False
+    try:
+        lock = open(SWITCH_LOCK, "w")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("уже выполняется другое переключение — пропускаем", flush=True)
+        try: lock.close()
+        except OSError: pass
+        return False
+    except OSError as e:
+        print(f"не удалось открыть lock: {e}", flush=True)
+        try: lock.close()
+        except OSError: pass
+        return False
+    try:
+        return await _do_next_locked(guard)
+    finally:
+        try: fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError: pass
+        try: lock.close()
+        except OSError: pass
+
+
+async def _do_next_locked(guard=None):
     accounts = load_accounts()
     if not accounts:
         print("accounts.tsv пуст — добавьте аккаунты", flush=True)
         return False
     banned = banned_set()
-    cur = await desktop_email()
+    try:
+        cur = await desktop_email()
+    except Exception as e:
+        print(f"не удалось определить текущий аккаунт: {type(e).__name__}: {str(e)[:80]}", flush=True)
+        cur = None
     # Замеряем всех кандидатов и выбираем по стратегии (порог SWITCH_AT_USED).
     cands = []
+    cur_cf = (cur or "").casefold()
     for a in accounts:
-        if a["email"] == cur or a["email"] in banned:
+        if a["email"].casefold() == cur_cf or a["email"] in banned:
             continue
         u = await usage_for(a["email"])
         used = u.get("five_h_used")
-        if u.get("err") or not isinstance(used, (int, float)):
+        if u.get("err") or not isinstance(used, (int, float)) or isinstance(used, bool):
             # Любая ошибка замера (нет входа, нет CDP, таймаут) — пропускаем кандидата.
             print(f"пропускаю ({u.get('err') or 'нет данных'}):", a["email"], flush=True)
             continue
@@ -995,11 +1086,18 @@ async def do_watch(interval, guard=None):
             cur = await desktop_email()
             u = await usage_for(cur) if cur else {"err": "no-account"}
             used = u.get("five_h_used")
-            reached = u.get("reached") or (isinstance(used, (int, float)) and used >= SWITCH_AT_USED)
+            reached = u.get("reached") or (isinstance(used, (int, float)) and not isinstance(used, bool)
+                                           and used >= SWITCH_AT_USED)
             print(time.strftime("%H:%M:%S"), cur, "5h использовано:", used,
                   "сброс:", fmt_reset(u.get("five_h_reset_s")), "allowed:", u.get("allowed"), flush=True)
-            if reached or u.get("err") in ("no-token", "http 401"):
-                print(f"лимит на пороге {SWITCH_AT_USED:g}% -> следующий аккаунт", flush=True)
+            # Переключаем и при разлогиненном/мёртвом аккаунте, иначе watch вечно
+            # печатает одну и ту же ошибку и никогда не выберет другой аккаунт.
+            err = str(u.get("err") or "")
+            dead = (not cur) or cur in ("anon", "err") or err in ("no-token", "no-account", "login-fail")
+            dead = dead or err.startswith("oauth http 401") or err.startswith("oauth http 400")
+            if reached or dead:
+                print(f"лимит на пороге {SWITCH_AT_USED:g}% или аккаунт недоступен "
+                      f"({err or 'ok'}) -> следующий аккаунт", flush=True)
                 await do_next(guard)
         except Exception as e:
             # Ошибка одного круга не должна убивать цикл автопереключения.
@@ -1026,9 +1124,18 @@ async def main():
         try:
             if await _dispatch(cmd, argv, accounts, guard) is False:
                 sys.exit(1)
+        except KeyboardInterrupt:
+            # Ctrl+C посреди перезапуска/входа не должен оставлять десктоп
+            # убитым или разлогиненным — сообщаем и выходим штатно.
+            print("\nпрервано пользователем (Ctrl+C)", flush=True)
+            sys.exit(130)
         except Exception as e:
             print(f"сбой: {type(e).__name__}: {str(e)[:200]}", flush=True)
             sys.exit(1)
+        finally:
+            # Безголовый Chrome с залогиненной сессией не должен оставаться слушать CDP.
+            try: stop_headless()
+            except Exception: pass
 
 
 async def _dispatch(cmd, argv, accounts, guard):
@@ -1041,7 +1148,7 @@ async def _dispatch(cmd, argv, accounts, guard):
             if a["email"] in banned:
                 continue
             n += 1
-            print(f"{n}. {a['email']}" + (" <- сейчас" if a["email"] == cur else ""))
+            print(f"{n}. {a['email']}" + (" <- сейчас" if a["email"].casefold() == (cur or "").casefold() else ""))
         if banned:
             print(f"(в бане скрыто: {len(banned)} — gptdesk list --all)", flush=True)
         return
@@ -1050,7 +1157,7 @@ async def _dispatch(cmd, argv, accounts, guard):
         banned = banned_set()
         for i, a in enumerate(accounts, 1):
             tag = " [бан]" if a["email"] in banned else ""
-            print(f"{i}. {a['email']}{tag}" + (" <- сейчас" if a["email"] == cur else ""))
+            print(f"{i}. {a['email']}{tag}" + (" <- сейчас" if a["email"].casefold() == (cur or "").casefold() else ""))
         return
     if cmd == "who":
         print("десктоп-аккаунт:", await desktop_email() or "(никто)")
@@ -1088,31 +1195,31 @@ async def _dispatch(cmd, argv, accounts, guard):
     if cmd == "watch":
         if not ensure_desktop():
             return False
-        await do_watch(int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 300, guard=guard)
+        interval = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 300
+        await do_watch(max(10, interval), guard=guard)
         return
-    if cmd in ("switch", "next") or argv[0][0].isdigit() or "@" in argv[0]:
-        # Аварийный стоп PAUSE_SWITCH действует только на АВТО-переключение (next).
-        # Явный выбор аккаунта пользователем (switch <email|номер>) не блокируем.
-        if cmd == "next" and os.path.exists(os.path.join(DIR, "PAUSE_SWITCH")):
-            print("авто-переключения на паузе (PAUSE_SWITCH) — ничего не меняю", flush=True)
-            return False
+    if cmd in ("switch", "next") or (argv[0][:1].isdigit()) or "@" in argv[0]:
+        # do_next сам берёт SWITCH_LOCK и проверяет PAUSE_SWITCH (его же вызывает watch).
+        if cmd == "next":
+            if not ensure_desktop():
+                return False
+            return await do_next(guard)
         # Один переключатель за раз: GUI-цикл и ручной запуск не должны пересекаться.
         try:
             lock = open(SWITCH_LOCK, "w")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("уже выполняется другое переключение — пропускаем", flush=True)
-            lock.close()
+            try: lock.close()
+            except OSError: pass
             return False
         except OSError as e:
             print(f"не удалось открыть lock: {e}", flush=True)
+            try: lock.close()
+            except OSError: pass
             return False
         try:
-            if cmd == "next":
-                if not ensure_desktop():
-                    return False
-                return await do_next(guard)
-            arg = argv[-1]
+            arg = argv[1] if len(argv) > 1 else ""
             if arg.isdigit():
                 shown = [a for a in accounts if a["email"] not in banned_set()]
                 i = int(arg) - 1
@@ -1122,10 +1229,12 @@ async def _dispatch(cmd, argv, accounts, guard):
                 if not ensure_desktop():
                     return False
                 return await do_switch(shown[i]["email"], guard=guard)
-            else:
+            elif arg:
                 if not ensure_desktop():
                     return False
                 return await do_switch(arg, guard=guard)
+            print("укажите аккаунт: gptdesk switch <email|номер>", flush=True)
+            return False
         finally:
             try:fcntl.flock(lock, fcntl.LOCK_UN)
             except OSError:pass

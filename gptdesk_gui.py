@@ -283,6 +283,8 @@ class Card:
         at=self.row.observed
         if not at or all(l.left is None for l in self.row.limits):
             status='Нет данных'
+            if getattr(self.row,'reason',''):
+                status+=' · '+self.row.reason[:48]
         else:
             dt=datetime.fromtimestamp(at)
             old=now-at>3600
@@ -432,6 +434,7 @@ class Desk:
         self.syncing=False
         self.all_running=False
         self.all_proc=None
+        self.all_started=0
         self.auto=False
         self.auto_at=0
         self.sync_note=False
@@ -770,6 +773,14 @@ class Desk:
             self.auto=False
             self.auto_at=0
             if self.busy:self.working(False)
+        # Страховка: фоновый проход не должен залипнуть навсегда (иначе таймер
+        # перестаёт запускать обновления и данные «замирают»).
+        if self.all_running and self.all_started and clock-self.all_started>1200:
+            self.all_running=False
+            self.all_proc=None
+            self.all_started=0
+            self.next_read=clock+60
+            if not self.busy:self.all_spinner(False)
         if clock>=self.next_file:
             self.next_file=clock+5
             stamp=self.file_stamp()
@@ -815,6 +826,7 @@ class Desk:
         """Один проход по всем аккаунтам: текущий и остальные обновляются одновременно."""
         if self.all_running:return
         self.all_running=True
+        self.all_started=time.monotonic()
         self.next_read=time.monotonic()+300
         # Не блокируем интерфейс: синхронизация идёт фоном, кнопки остаются доступны.
         self.all_spinner(True)
@@ -831,10 +843,14 @@ class Desk:
                     except OSError:pass
             finally:
                 self.all_proc=None
+            # Сразу снимаем флаг и перерисовываем по файлу: определение текущего
+            # аккаунта (codex app-server) может зависнуть и раньше залипало
+            # all_running=True навсегда — тогда таймер больше не запускал проход.
+            GLib.idle_add(self.all_done,None,None)
             key,live=None,None
             try:key,live=current()
             except Exception:pass
-            GLib.idle_add(self.all_done,key,live)
+            GLib.idle_add(self.all_active,key,live)
         threading.Thread(target=worker,daemon=True).start()
 
     def stop_refresh(self):
@@ -867,6 +883,14 @@ class Desk:
         if self.sync_note:
             self.sync_note=False
             self.message('Данные обновлены.')
+        return False
+
+    def all_active(self,key,live):
+        """Уточняем текущий аккаунт после прохода (не блокирует снятие флага)."""
+        if self.closed:return False
+        if key:self.key=key
+        if live:self.live=live
+        self.render()
         return False
 
     def auto_next(self):

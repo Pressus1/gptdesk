@@ -566,6 +566,8 @@ def parse_usage_json(j):
             "five_h_used": five.get("used_percent"), "five_h_reset_s": five.get("reset_after_seconds"),
             "week_used": week.get("used_percent"), "week_reset_s": week.get("reset_after_seconds"),
             "allowed": rl.get("allowed"),
+            # HTTP-путь тоже должен сообщать, что лимит исчерпан (недельное окно и т.п.).
+            "reached": bool(rl.get("limit_reached") or rl.get("reached")),
             "reset_credits": credits if isinstance(credits, (int, float)) else None,
             "sub_renews": None, "sub_plan": j.get("plan_type")}
 
@@ -804,4 +806,5 @@ async def main():
     await cdp.ws.close()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
