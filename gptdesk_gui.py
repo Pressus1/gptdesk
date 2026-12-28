@@ -776,6 +776,9 @@ class Desk:
         # Страховка: фоновый проход не должен залипнуть навсегда (иначе таймер
         # перестаёт запускать обновления и данные «замирают»).
         if self.all_running and self.all_started and clock-self.all_started>1200:
+            # Сначала реально гасим зависший процесс, иначе новый проход пойдёт
+            # поверх живого старого и данные на экране разъедутся.
+            self.stop_refresh()
             self.all_running=False
             self.all_proc=None
             self.all_started=0
@@ -843,10 +846,9 @@ class Desk:
                     except OSError:pass
             finally:
                 self.all_proc=None
-            # Сразу снимаем флаг и перерисовываем по файлу: определение текущего
-            # аккаунта (codex app-server) может зависнуть и раньше залипало
-            # all_running=True навсегда — тогда таймер больше не запускал проход.
-            GLib.idle_add(self.all_done,None,None)
+            # ВАЖНО: all_running снимается только в финальном колбэке (all_active),
+            # иначе между снятием флага и завершением current() таймер успевал
+            # запустить второй проход поверх живого.
             key,live=None,None
             try:key,live=current()
             except Exception:pass
@@ -858,7 +860,22 @@ class Desk:
         proc=getattr(self,'all_proc',None)
         if not proc or proc.poll() is not None:return
         try:os.killpg(os.getpgid(proc.pid),15)
-        except (OSError,ProcessLookupError):pass
+        except (OSError,ProcessLookupError):
+            try:proc.terminate()
+            except OSError:pass
+        # Если SIGTERM не подействовал — добиваем SIGKILL, чтобы старый проход
+        # не жил параллельно с новым и не перетирал данные.
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:os.killpg(os.getpgid(proc.pid),9)
+            except (OSError,ProcessLookupError):
+                try:proc.kill()
+                except OSError:pass
+            try:proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:pass
+        except OSError:
+            pass
 
     def all_spinner(self,yes):
         if self.closed:return
@@ -866,11 +883,13 @@ class Desk:
         self.spinner.set_spinning(yes and animate(self.window))
         self.sync_icon.set_visible(not yes or not animate(self.window))
 
-    def all_done(self,key=None,live=None):
+    def all_active(self,key,live):
+        """Финал прохода: снимаем флаг, уточняем текущий аккаунт, перерисовываем.
+        Единственная точка завершения — иначе таймер успевал стартовать второй
+        проход поверх живого (флаг снимался раньше, чем заканчивался current())."""
+        if self.closed:return False
         self.all_running=False
-        # Отсчёт следующего прохода — от КОНЦА текущего, а не от начала.
-        # Иначе проход длиннее интервала сразу же перезапускается и спиннер
-        # не гаснет ни на секунду (переключение аккаунта становится недоступно).
+        self.all_started=0
         self.next_read=time.monotonic()+(self.interval or 300)
         if key:self.key=key
         if live:self.live=live
@@ -883,14 +902,6 @@ class Desk:
         if self.sync_note:
             self.sync_note=False
             self.message('Данные обновлены.')
-        return False
-
-    def all_active(self,key,live):
-        """Уточняем текущий аккаунт после прохода (не блокирует снятие флага)."""
-        if self.closed:return False
-        if key:self.key=key
-        if live:self.live=live
-        self.render()
         return False
 
     def auto_next(self):

@@ -14,6 +14,7 @@ import asyncio
 import base64
 import datetime
 import json
+import fcntl
 import os
 import sys
 import time
@@ -220,6 +221,7 @@ async def do_login(cdp, email, password, secret, clear_cookies=None):
     await nav(cdp, "https://auth.openai.com/log-in", 8)
     stale = 0
     code_attempts = 0
+    net_errors = 0
     for step in range(24):
         info = await cdp.eval(STATE_JS)
         print("STEP", step, json.dumps(info, ensure_ascii=False)[:700], flush=True)
@@ -283,6 +285,17 @@ async def do_login(cdp, email, password, secret, clear_cookies=None):
             print("AUTH_ERROR_PAGE", flush=True)
             return False
         u = info["url"] or ""
+        # Сетевая ошибка Chrome (нет связи, DNS, сброс): страница chrome-error://.
+        # Перезагружаемся, а если ошибка повторяется — выходим, не молотя 24 шага.
+        if u.startswith("chrome-error://"):
+            net_errors += 1
+            if net_errors > 3:
+                print("NET_ERROR_GIVEUP", u[:80], flush=True)
+                return False
+            print(f"NET_ERROR reload {net_errors}", flush=True)
+            await nav(cdp, "https://auth.openai.com/log-in", 6)
+            await asyncio.sleep(3)
+            continue
         # «Welcome back / Choose an account»: отправляем форму карточки напрямую.
         if "choose-an-account" in u:
             stale = 0
@@ -469,35 +482,54 @@ def load_tokens():
     return out
 
 
+def _write_tokens(rows, drop_key=None):
+    """Атомарная запись tokens.tsv под flock: параллельные save_token не теряют токены."""
+    lock_path = TOKENS_TSV + ".lock"
+    try:
+        lock = open(lock_path, "a+")
+    except OSError:
+        lock = None
+    try:
+        if lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            except OSError:
+                pass
+        # Перечитываем под локом: между вызовом и записью могли появиться новые ключи.
+        current = load_tokens()
+        current.update(rows)
+        if drop_key:
+            current.pop(drop_key, None)
+        tmp = f"{TOKENS_TSV}.tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
+            for e, t in current.items():
+                f.write(f"{e}\t{t}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, TOKENS_TSV)
+        try:
+            os.chmod(TOKENS_TSV, 0o600)
+        except OSError:
+            pass
+        return current
+    finally:
+        if lock:
+            try: fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError: pass
+            try: lock.close()
+            except OSError: pass
+
+
 def save_token(email, refresh_token):
     """Обновить/дописать строку токена (refresh-токены ротируются)."""
-    rows = load_tokens()
-    rows[email.casefold()] = refresh_token
-    tmp = TOKENS_TSV + ".tmp"
-    with open(tmp, "w") as f:
-        for e, t in rows.items():
-            f.write(f"{e}\t{t}\n")
-    os.replace(tmp, TOKENS_TSV)
-    try:
-        os.chmod(TOKENS_TSV, 0o600)
-    except OSError:
-        pass
+    _write_tokens({email.casefold(): refresh_token})
 
 
 def drop_token(email):
     """Убрать мёртвый refresh-токен (десктопный Codex мог ротировать его сам)."""
-    rows = load_tokens()
-    if rows.pop(email.casefold(), None) is None:
+    if email.casefold() not in load_tokens():
         return
-    tmp = TOKENS_TSV + ".tmp"
-    with open(tmp, "w") as f:
-        for e, t in rows.items():
-            f.write(f"{e}\t{t}\n")
-    os.replace(tmp, TOKENS_TSV)
-    try:
-        os.chmod(TOKENS_TSV, 0o600)
-    except OSError:
-        pass
+    _write_tokens({}, drop_key=email.casefold())
 
 
 def bootstrap_tokens():

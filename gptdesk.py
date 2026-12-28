@@ -910,11 +910,15 @@ def fmt_reset(sec):
 
 # ---------------------------------------------------------------- сценарии
 async def do_switch(target_email, verbose=True, guard=None):
-    accounts = {a["email"]: a for a in load_accounts()}
-    if target_email not in accounts:
+    # Email сравниваем без учёта регистра и пробелов: «Lumper.Thrones.6b@ICLOUD.com»
+    # должен находить аккаунт из accounts.tsv, а не падать «аккаунт не найден».
+    wanted = (target_email or "").strip().casefold()
+    accounts = {a["email"].casefold(): a for a in load_accounts()}
+    if wanted not in accounts:
         print("аккаунт не найден:", target_email)
         return False
-    a = accounts[target_email]
+    a = accounts[wanted]
+    target_email = a["email"]
 
     if not ensure_desktop():
         print("десктоп не поднялся с CDP на порту", DESKTOP_PORT)
