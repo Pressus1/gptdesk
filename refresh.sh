@@ -63,7 +63,9 @@ for _ in $(seq 1 10); do
   sleep 1
 done
 
-"$CHROME" --headless=new --incognito --user-agent="$UA" \
+# Профиль постоянный (не --incognito): сессии аккаунтов переживают проходы,
+# поэтому повторный вход нужен только когда cookies протухли.
+"$CHROME" --headless=new --user-agent="$UA" \
   --user-data-dir="$PROFILE" --remote-debugging-port="$PORT" \
   --no-first-run --no-default-browser-check --disable-gpu \
   --noerrdialogs --disable-dev-shm-usage $CHROME_EXTRA_ARGS about:blank \
