@@ -219,6 +219,7 @@ async def do_login(cdp, email, password, secret, clear_cookies=None):
     # email там отдаётся сразу, а после входа OpenAI сам вернёт на chatgpt.com.
     await nav(cdp, "https://auth.openai.com/log-in", 8)
     stale = 0
+    code_attempts = 0
     for step in range(24):
         info = await cdp.eval(STATE_JS)
         print("STEP", step, json.dumps(info, ensure_ascii=False)[:700], flush=True)
@@ -240,12 +241,17 @@ async def do_login(cdp, email, password, secret, clear_cookies=None):
             stale = 0
             body_low = (info.get("body") or "").lower()
             # Сервер отверг код (гонка 30-секундного окна TOTP) — ждём следующее окно,
-            # иначе повторяется тот же код и снова получаем «Incorrect code».
+            # а затем вводим НОВЫЙ код. Страница держит старый текст ошибки, поэтому
+            # ждём окно здесь и сразу идём вводить (без continue обратно в эту ветку).
             if "incorrect code" in body_low or "invalid code" in body_low or "неверн" in body_low:
+                code_attempts += 1
+                if code_attempts > 3:
+                    # Секрет не совпадает с аккаунтом — дальше жать бессмысленно.
+                    print("TOTP_GIVEUP", flush=True)
+                    return False
                 wait = 30 - (time.time() % 30) + 1
-                print(f"TOTP_RETRY wait {wait:.0f}s", flush=True)
+                print(f"TOTP_RETRY wait {wait:.0f}s (попытка {code_attempts})", flush=True)
                 await asyncio.sleep(wait)
-                continue
             code = None
             if os.environ.get("GPTDESK_2FA_LIVE") == "1":
                 try:
