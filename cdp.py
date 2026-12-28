@@ -266,6 +266,12 @@ async def do_login(cdp, email, password, secret, clear_cookies=None):
                 except Exception as e:
                     print("2FA_LIVE_FAIL", type(e).__name__, flush=True)
             if code is None:
+                # Не генерируем код на границе 30-секундного окна: сервер может
+                # получить его уже после смены окна и ответить «Incorrect code».
+                left = 30 - (time.time() % 30)
+                if left < 4:
+                    print(f"TOTP_EDGE wait {left + 1:.0f}s", flush=True)
+                    await asyncio.sleep(left + 1)
                 code = totp_local(secret)
             sel = "input[name=code], input[autocomplete=one-time-code], input[inputmode=numeric]"
             ok = await cdp.eval(f"({SET_VALUE_JS})('{sel}', {json.dumps(code)})")

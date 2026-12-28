@@ -431,6 +431,7 @@ class Desk:
         self.add_cancel=None
         self.syncing=False
         self.all_running=False
+        self.all_proc=None
         self.auto=False
         self.auto_at=0
         self.sync_note=False
@@ -812,20 +813,36 @@ class Desk:
 
     def refresh_all(self):
         """Один проход по всем аккаунтам: текущий и остальные обновляются одновременно."""
+        if self.all_running:return
         self.all_running=True
         self.next_read=time.monotonic()+300
         # Не блокируем интерфейс: синхронизация идёт фоном, кнопки остаются доступны.
         self.all_spinner(True)
         def worker():
+            proc=None
             try:
-                subprocess.run(['bash',str(ROOT/'refresh.sh')],stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL,timeout=900)
-            except (OSError,subprocess.TimeoutExpired):pass
+                proc=subprocess.Popen(['bash',str(ROOT/'refresh.sh')],stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL,start_new_session=True)
+                self.all_proc=proc
+                proc.wait(timeout=900)
+            except (OSError,subprocess.TimeoutExpired):
+                if proc:
+                    try:proc.terminate()
+                    except OSError:pass
+            finally:
+                self.all_proc=None
             key,live=None,None
             try:key,live=current()
             except Exception:pass
             GLib.idle_add(self.all_done,key,live)
         threading.Thread(target=worker,daemon=True).start()
+
+    def stop_refresh(self):
+        """Прервать фоновый проход лимитов (перед переключением аккаунта)."""
+        proc=getattr(self,'all_proc',None)
+        if not proc or proc.poll() is not None:return
+        try:os.killpg(os.getpgid(proc.pid),15)
+        except (OSError,ProcessLookupError):pass
 
     def all_spinner(self,yes):
         if self.closed:return
@@ -835,6 +852,10 @@ class Desk:
 
     def all_done(self,key=None,live=None):
         self.all_running=False
+        # Отсчёт следующего прохода — от КОНЦА текущего, а не от начала.
+        # Иначе проход длиннее интервала сразу же перезапускается и спиннер
+        # не гаснет ни на секунду (переключение аккаунта становится недоступно).
+        self.next_read=time.monotonic()+(self.interval or 300)
         if key:self.key=key
         if live:self.live=live
         data=snapshots()
@@ -999,6 +1020,8 @@ class Desk:
         dlg.present()
 
     def confirm(self,cmd,row,name):
+        # Фоновый проход лимитов (all_running) переключению не мешает:
+        # блокируем только собственную операцию выхода/переключения.
         if self.busy or self.add_cancel:
             self.message('Дождитесь завершения обновления.')
             return
@@ -1011,6 +1034,8 @@ class Desk:
         def answer(dialog,response):
             dialog.destroy()
             if response!=Gtk.ResponseType.OK or self.busy:return
+            # Переключение важнее фонового замера: гасим его, чтобы не делили Chrome/лок.
+            self.stop_refresh()
             self.working(True)
             self.message('Выполняется выход…' if cmd=='logout' else 'Переключаем аккаунт…')
             args=[sys.executable,str(ROOT/'gptdesk.py'),cmd]

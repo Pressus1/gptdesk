@@ -1091,9 +1091,10 @@ async def _dispatch(cmd, argv, accounts, guard):
         await do_watch(int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 300, guard=guard)
         return
     if cmd in ("switch", "next") or argv[0][0].isdigit() or "@" in argv[0]:
-        # Аварийный стоп: файл PAUSE_SWITCH запрещает любые переключения.
-        if os.path.exists(os.path.join(DIR, "PAUSE_SWITCH")):
-            print("переключения на паузе (PAUSE_SWITCH) — ничего не меняю", flush=True)
+        # Аварийный стоп PAUSE_SWITCH действует только на АВТО-переключение (next).
+        # Явный выбор аккаунта пользователем (switch <email|номер>) не блокируем.
+        if cmd == "next" and os.path.exists(os.path.join(DIR, "PAUSE_SWITCH")):
+            print("авто-переключения на паузе (PAUSE_SWITCH) — ничего не меняю", flush=True)
             return False
         # Один переключатель за раз: GUI-цикл и ручной запуск не должны пересекаться.
         try:
